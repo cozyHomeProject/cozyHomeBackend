@@ -1,0 +1,93 @@
+# Con cada push a main (o a mano desde la pestaña Actions):
+#   1. build de la imagen en un runner ARM, la misma arquitectura que la VM Ampere de Oracle
+#   2. la manda a la VM por SSH (docker save | ssh docker load), sin registry
+#   3. recrea solo el backend; la base, el front y el túnel siguen corriendo
+#   4. verifica la API por internet, a través del túnel de Cloudflare
+#
+# Secrets del repo (Settings > Secrets and variables > Actions):
+#   VM_HOST          IP pública de la VM
+#   VM_SSH_KEY       llave PRIVADA creada solo para GitHub Actions
+#   VM_KNOWN_HOSTS   salida de: ssh-keyscan -t ed25519 <IP>
+name: Deploy backend a la VM
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Un deploy por vez: si se mergean dos PRs seguidos, el segundo espera al primero.
+concurrency:
+  group: deploy-vm
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    environment: produccion
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build de la imagen
+        run: |
+          TAG="${GITHUB_SHA::7}"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          docker build -q -t "cozyhome-backend:$TAG" -t cozyhome-backend:latest .
+
+      - name: Configurar SSH
+        env:
+          VM_HOST: ${{ secrets.VM_HOST }}
+          VM_SSH_KEY: ${{ secrets.VM_SSH_KEY }}
+          VM_KNOWN_HOSTS: ${{ secrets.VM_KNOWN_HOSTS }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$VM_SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          # Huella fija de la VM: si alguien se hace pasar por ella, ssh se niega a conectar
+          printf '%s\n' "$VM_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          cat > ~/.ssh/config <<EOF
+          Host vm
+            HostName $VM_HOST
+            User deploy
+            IdentityFile ~/.ssh/id_deploy
+            IdentitiesOnly yes
+            BatchMode yes
+            StrictHostKeyChecking yes
+            ConnectTimeout 15
+          EOF
+          ssh vm true
+
+      - name: Copiar la imagen a la VM
+        run: |
+          docker save "cozyhome-backend:$TAG" cozyhome-backend:latest \
+            | gzip | ssh vm 'gunzip | docker load -q'
+
+      - name: Recrear el backend
+        run: |
+          ssh vm "cd cozyhome &&
+            BACKEND_TAG=$TAG docker compose up -d --no-deps --force-recreate --wait backend &&
+            docker compose ps --format 'table {{.Service}}\t{{.Image}}\t{{.Status}}' &&
+            docker image prune -f >/dev/null"
+
+      - name: Verificar por internet
+        run: |
+          URL="$(ssh vm 'cd cozyhome && docker compose logs tunnel 2>/dev/null' \
+            | grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' | tail -1)"
+          [ -n "$URL" ] || { echo "::error::El túnel no tiene URL (docker compose logs tunnel)"; exit 1; }
+          for _ in $(seq 1 20); do
+            if curl -fs --max-time 5 "$URL/api/backend/actuator/health" | grep -q '"UP"'; then
+              echo "### Backend \`$TAG\` en línea" >> "$GITHUB_STEP_SUMMARY"
+              echo "$URL" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "::error::$URL/api/backend/actuator/health no respondió UP"
+          exit 1
+
+      - name: Borrar la llave del runner
+        if: always()
+        run: rm -f ~/.ssh/id_deploy
